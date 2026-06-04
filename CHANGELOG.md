@@ -2,6 +2,7 @@
 * Optimise write performance particularly for partial buffer writes.
 * Add inlining hints to improve read performance.
 * Fix client handshakes for WebSocket URLs with a query string and no path.
+* Drop sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`, ...) when `connect` follows a redirect to a different origin.
 
 # 0.30.0
 
