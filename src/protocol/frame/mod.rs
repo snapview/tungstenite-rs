@@ -146,6 +146,19 @@ impl FrameCodec {
         }
     }
 
+    pub(super) fn has_pending_write(&self) -> bool {
+        !self.out_buffer.is_empty()
+    }
+
+    pub(super) fn into_frame_bytes(self) -> Vec<u8> {
+        let Some((header, len)) = self.header else { return self.in_buffer.into() };
+        // A read can consume the header and then block partway through its payload.
+        let mut input = Vec::with_capacity(header.len(len) + self.in_buffer.len());
+        header.format_buf(len, &mut input);
+        input.extend_from_slice(&self.in_buffer);
+        input
+    }
+
     /// Sets a maximum size for the out buffer.
     pub(super) fn set_max_out_buffer_len(&mut self, max: usize) {
         self.max_out_buffer_len = max;
