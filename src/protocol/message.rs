@@ -1,4 +1,7 @@
-use super::frame::{CloseFrame, Frame};
+use super::{
+    check_max_size,
+    frame::{CloseFrame, Frame},
+};
 use crate::{
     error::{CapacityError, Error, Result},
     protocol::frame::Utf8Bytes,
@@ -73,6 +76,14 @@ mod string_collect {
                 Ok(self.data)
             }
         }
+
+        pub fn into_bytes(self) -> Vec<u8> {
+            let mut bytes = self.data.into_bytes();
+            if let Some(tail) = self.incomplete {
+                bytes.extend_from_slice(&tail.buffer[..usize::from(tail.buffer_len)]);
+            }
+            bytes
+        }
     }
 }
 
@@ -92,13 +103,28 @@ enum IncompleteMessageCollector {
 }
 
 impl IncompleteMessage {
-    /// Create new.
-    pub fn new(message_type: MessageType) -> Self {
-        IncompleteMessage {
-            collector: match message_type {
-                MessageType::Binary => IncompleteMessageCollector::Binary(Vec::new()),
-                MessageType::Text => IncompleteMessageCollector::Text(StringCollector::new()),
-            },
+    /// Start collecting a fragmented message from its initial payload.
+    pub fn new(
+        message_type: MessageType,
+        payload: Bytes,
+        size_limit: Option<usize>,
+    ) -> Result<Self> {
+        check_max_size(payload.len(), size_limit)?;
+        let collector = match message_type {
+            MessageType::Binary => IncompleteMessageCollector::Binary(payload.into()),
+            MessageType::Text => {
+                let mut text = StringCollector::new();
+                text.extend(payload)?;
+                IncompleteMessageCollector::Text(text)
+            }
+        };
+        Ok(IncompleteMessage { collector })
+    }
+
+    pub(super) fn into_parts(self) -> (MessageType, Vec<u8>) {
+        match self.collector {
+            IncompleteMessageCollector::Text(text) => (MessageType::Text, text.into_bytes()),
+            IncompleteMessageCollector::Binary(bytes) => (MessageType::Binary, bytes),
         }
     }
 
@@ -146,9 +172,12 @@ impl IncompleteMessage {
     }
 }
 
-/// The type of incomplete message.
+/// The type of a fragmented data message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageType {
+    /// A text message. A fragment may end in the middle of a UTF-8 character.
     Text,
+    /// A binary message.
     Binary,
 }
 

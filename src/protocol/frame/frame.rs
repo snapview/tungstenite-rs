@@ -98,7 +98,7 @@ impl FrameHeader {
         Ok(())
     }
 
-    fn format_buf(&self, length: u64, output: &mut impl BufMut) {
+    pub(super) fn format_buf(&self, length: u64, output: &mut impl BufMut) {
         let code: u8 = self.opcode.into();
 
         output.put_u8({

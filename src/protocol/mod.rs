@@ -4,14 +4,17 @@ pub mod frame;
 
 mod message;
 
-pub use self::{frame::CloseFrame, message::Message};
+pub use self::{
+    frame::CloseFrame,
+    message::{Message, MessageType},
+};
 
 use self::{
     frame::{
         coding::{CloseCode, Control as OpCtl, Data as OpData, OpCode},
         Frame, FrameCodec,
     },
-    message::{IncompleteMessage, MessageType},
+    message::IncompleteMessage,
 };
 use crate::{
     error::{CapacityError, Error, ProtocolError, Result},
@@ -30,6 +33,18 @@ pub enum Role {
     Server,
     /// This socket is a client
     Client,
+}
+
+/// The receive state of an open WebSocket between calls to [`WebSocket::read`].
+///
+/// These buffers can be sent with the underlying connection to another process.
+/// Supply the same role and configuration to [`WebSocket::from_read_parts`] when resuming.
+#[derive(Debug, Default)]
+pub struct WebSocketReadState {
+    /// WebSocket frame bytes to parse before reading the stream, including any partial frame.
+    pub read_buffer: Vec<u8>,
+    /// The type and unmasked payload accumulated from complete fragments of an unfinished message.
+    pub incomplete_message: Option<(MessageType, Vec<u8>)>,
 }
 
 /// The configuration for WebSocket connection.
@@ -199,9 +214,49 @@ impl<Stream> WebSocket<Stream> {
         }
     }
 
-    /// Consumes the `WebSocket` and returns the underlying stream.
+    /// Consumes the `WebSocket` and returns the underlying stream, discarding buffered state.
+    /// Use [`try_into_read_parts`](Self::try_into_read_parts) to resume an open connection.
     pub fn into_inner(self) -> Stream {
         self.socket
+    }
+
+    /// Separates an open WebSocket into its stream and all input still to be delivered.
+    ///
+    /// Returns the original WebSocket if the closing handshake has started or tungstenite has
+    /// pending output. Call [`flush`](Self::flush) to finish queued writes, including automatic
+    /// pong replies. The caller is responsible for any buffering in the underlying stream.
+    pub fn try_into_read_parts(self) -> Result<(Stream, WebSocketReadState), Self> {
+        let ctx = &self.context;
+        let pending_control = ctx.additional_send.is_some() || ctx.unflushed_additional;
+        if !ctx.state.is_active() || pending_control || ctx.frame.has_pending_write() {
+            return Err(self);
+        }
+        let WebSocketContext { frame, incomplete, .. } = self.context;
+        let read_buffer = frame.into_frame_bytes();
+        let incomplete_message = incomplete.map(IncompleteMessage::into_parts);
+        Ok((self.socket, WebSocketReadState { read_buffer, incomplete_message }))
+    }
+
+    /// Resumes a connection split by [`try_into_read_parts`](Self::try_into_read_parts).
+    ///
+    /// The accumulated message payload is checked against the configured message size limit.
+    /// For text messages, a trailing partial UTF-8 character is completed by subsequent fragments.
+    /// Buffered frames are parsed with the supplied role and limits on the next read.
+    ///
+    /// # Panics
+    /// Panics if `config` is invalid, as in [`from_raw_socket`](Self::from_raw_socket).
+    pub fn from_read_parts(
+        stream: Stream,
+        state: WebSocketReadState,
+        role: Role,
+        config: Option<WebSocketConfig>,
+    ) -> Result<Self> {
+        let mut socket = Self::from_partially_read(stream, state.read_buffer, role, config);
+        if let Some((kind, data)) = state.incomplete_message {
+            let limit = socket.context.config.max_message_size;
+            socket.context.incomplete = Some(IncompleteMessage::new(kind, data.into(), limit)?);
+        }
+        Ok(socket)
     }
 
     /// Returns a shared reference to the inner stream.
@@ -703,8 +758,8 @@ impl WebSocketContext {
                         }
                     }
                     (Some((payload, t)), false) => {
-                        let mut incomplete = IncompleteMessage::new(t);
-                        incomplete.extend(payload, self.config.max_message_size)?;
+                        let incomplete =
+                            IncompleteMessage::new(t, payload, self.config.max_message_size)?;
                         self.incomplete = Some(incomplete);
                         Ok(None)
                     }

@@ -2,6 +2,7 @@
 * Optimise write performance particularly for partial buffer writes.
 * Add inlining hints to improve read performance.
 * Fix client handshakes for WebSocket URLs with a query string and no path.
+* Add `WebSocket::try_into_read_parts` and `WebSocket::from_read_parts` for handing off open connections with buffered input.
 
 # 0.30.0
 
