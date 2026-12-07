@@ -14,7 +14,11 @@ use tungstenite::{
     },
 };
 
-fn create_http_request(uri: &str, subprotocols: Option<Vec<String>>) -> http::Request<()> {
+fn create_http_request(
+    uri: &str,
+    subprotocols: Option<Vec<String>>,
+    single_subprotocol_header: bool,
+) -> http::Request<()> {
     let uri = uri.parse::<http::Uri>().unwrap();
 
     let authority = uri.authority().unwrap().as_str();
@@ -34,7 +38,13 @@ fn create_http_request(uri: &str, subprotocols: Option<Vec<String>>) -> http::Re
         .header("Sec-WebSocket-Key", generate_key());
 
     if let Some(subprotocols) = subprotocols {
-        builder = builder.header("Sec-WebSocket-Protocol", subprotocols.join(", "));
+        if single_subprotocol_header {
+            builder = builder.header("Sec-WebSocket-Protocol", subprotocols.join(", "));
+        } else {
+            for subprotocol in subprotocols {
+                builder = builder.header("Sec-WebSocket-Protocol", subprotocol);
+            }
+        }
     }
 
     builder.uri(uri).body(()).unwrap()
@@ -64,9 +74,12 @@ fn test_server_send_no_subprotocol() {
     server_thread(3012, None);
     sleep(Duration::from_secs(1));
 
-    let err =
-        connect(create_http_request("ws://127.0.0.1:3012", Some(vec!["my-sub-protocol".into()])))
-            .unwrap_err();
+    let err = connect(create_http_request(
+        "ws://127.0.0.1:3012",
+        Some(vec!["my-sub-protocol".into()]),
+        true,
+    ))
+    .unwrap_err();
 
     assert!(matches!(
         err,
@@ -81,7 +94,7 @@ fn test_server_sent_subprotocol_none_requested() {
     server_thread(3013, Some(vec!["my-sub-protocol".to_string()]));
     sleep(Duration::from_secs(1));
 
-    let err = connect(create_http_request("ws://127.0.0.1:3013", None)).unwrap_err();
+    let err = connect(create_http_request("ws://127.0.0.1:3013", None, true)).unwrap_err();
 
     assert!(matches!(
         err,
@@ -99,6 +112,7 @@ fn test_invalid_subprotocol() {
     let err = connect(create_http_request(
         "ws://127.0.0.1:3014",
         Some(vec!["my-sub-protocol".to_string()]),
+        true,
     ))
     .unwrap_err();
 
@@ -121,6 +135,7 @@ fn test_request_multiple_subprotocols() {
             "my-sub-protocol-1".to_string(),
             "my-sub-protocol-2".to_string(),
         ]),
+        true,
     ))
     .unwrap();
 
@@ -131,12 +146,34 @@ fn test_request_multiple_subprotocols() {
 }
 
 #[test]
+fn test_request_multiple_subprotocols_in_multiple_headers() {
+    server_thread(3015, Some(vec!["my-sub-protocol-1".to_string()]));
+    sleep(Duration::from_secs(1));
+    let (_, response) = connect(create_http_request(
+        "ws://127.0.0.1:3015",
+        Some(vec![
+            "my-sub-protocol".to_string(),
+            "my-sub-protocol-1".to_string(),
+            "my-sub-protocol-2".to_string(),
+        ]),
+        false,
+    ))
+    .unwrap();
+
+    assert_eq!(
+        response.headers().get("Sec-WebSocket-Protocol").unwrap(),
+        "my-sub-protocol-1".parse::<http::HeaderValue>().unwrap()
+    );
+}
+
+#[test]
 fn test_request_multiple_subprotocols_with_initial_unknown() {
     server_thread(3016, Some(vec!["my-sub-protocol".to_string()]));
     sleep(Duration::from_secs(1));
     let (_, response) = connect(create_http_request(
         "ws://127.0.0.1:3016",
         Some(vec!["protocol-unknown-to-server".to_string(), "my-sub-protocol".to_string()]),
+        true,
     ))
     .unwrap();
 
@@ -154,6 +191,7 @@ fn test_request_single_subprotocol() {
     let (_, response) = connect(create_http_request(
         "ws://127.0.0.1:3017",
         Some(vec!["my-sub-protocol".to_string()]),
+        true,
     ))
     .unwrap();
 
