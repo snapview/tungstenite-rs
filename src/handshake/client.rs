@@ -196,10 +196,21 @@ pub fn generate_request(mut request: Request) -> Result<(Vec<u8>, String)> {
 }
 
 fn extract_subprotocols_from_request(request: &Request) -> Result<Option<Vec<String>>> {
-    if let Some(subprotocols) = request.headers().get("Sec-WebSocket-Protocol") {
-        Ok(Some(subprotocols.to_str()?.split(',').map(|s| s.trim().to_string()).collect()))
-    } else {
+    let subprotocols: Vec<String> = request
+        .headers()
+        .get_all("Sec-WebSocket-Protocol")
+        .iter()
+        .map::<Result<_>, _>(|subprotocols| {
+            Ok(subprotocols.to_str()?.split(',').map(|s| s.trim().to_string()))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    if subprotocols.is_empty() {
         Ok(None)
+    } else {
+        Ok(Some(subprotocols))
     }
 }
 
