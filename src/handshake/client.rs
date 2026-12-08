@@ -294,12 +294,27 @@ impl VerifyData {
 
 impl TryParse for Response {
     fn try_parse(buf: &[u8]) -> Result<Option<(usize, Self)>> {
-        let mut hbuffer = [httparse::EMPTY_HEADER; MAX_HEADERS];
-        let mut req = httparse::Response::new(&mut hbuffer);
-        Ok(match req.parse(buf)? {
-            Status::Partial => None,
-            Status::Complete(size) => Some((size, Response::from_httparse(req)?)),
-        })
+        let mut offset = 0;
+        loop {
+            let mut hbuffer = [httparse::EMPTY_HEADER; MAX_HEADERS];
+            let mut req = httparse::Response::new(&mut hbuffer);
+            let size = match req.parse(&buf[offset..])? {
+                Status::Partial => return Ok(None),
+                Status::Complete(size) => size,
+            };
+            let response = Response::from_httparse(req)?;
+            offset += size;
+
+            // A client must accept interim 1xx responses before the final one and may ignore
+            // them (RFC 9110, Section 15.2). For an upgrade, 101 is the final response.
+            if response.status().is_informational()
+                && response.status() != StatusCode::SWITCHING_PROTOCOLS
+            {
+                debug!("Ignoring interim response: {}", response.status());
+                continue;
+            }
+            return Ok(Some((offset, response)));
+        }
     }
 }
 
@@ -332,8 +347,11 @@ pub fn generate_key() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::machine::TryParse, generate_key, generate_request, Response};
-    use crate::client::IntoClientRequest;
+    use super::{
+        super::machine::TryParse, generate_key, generate_request, ClientHandshake, Response,
+    };
+    use crate::{client::IntoClientRequest, Message};
+    use std::io::{Cursor, Read, Result as IoResult, Write};
 
     #[test]
     fn random_keys() {
@@ -470,5 +488,65 @@ mod tests {
             req_bytes.windows(expected_header.len()).any(|window| window == expected_header),
             "Request should preserve the raw Latin-1 bytes"
         );
+    }
+
+    /// A stream that serves a fixed server reply and discards what the client writes.
+    struct ServerReply(Cursor<Vec<u8>>);
+
+    impl Read for ServerReply {
+        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for ServerReply {
+        fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> IoResult<()> {
+            Ok(())
+        }
+    }
+
+    const SWITCHING_PROTOCOLS: &[u8] = b"\
+        HTTP/1.1 101 Switching Protocols\r\n\
+        Upgrade: websocket\r\n\
+        Connection: Upgrade\r\n\
+        Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
+        \r\n";
+
+    fn client_handshake(reply: Vec<u8>) -> (crate::WebSocket<ServerReply>, Response) {
+        let mut request = "ws://localhost/".into_client_request().unwrap();
+        // Example key from RFC 6455, matching the `Sec-WebSocket-Accept` above.
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap());
+        ClientHandshake::start(ServerReply(Cursor::new(reply)), request, None)
+            .unwrap()
+            .handshake()
+            .unwrap()
+    }
+
+    #[test]
+    fn informational_response_before_switching_protocols() {
+        let mut reply =
+            b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n".to_vec();
+        reply.extend_from_slice(SWITCHING_PROTOCOLS);
+
+        let (_, response) = client_handshake(reply);
+        assert_eq!(response.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+        assert!(response.headers().get("Link").is_none());
+    }
+
+    #[test]
+    fn frame_after_informational_response_and_switching_protocols() {
+        let mut reply = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+        reply.extend_from_slice(SWITCHING_PROTOCOLS);
+        // An unmasked text frame "Hi" sent by the server right after the handshake.
+        reply.extend_from_slice(&[0x81, 0x02, b'H', b'i']);
+
+        let (mut socket, response) = client_handshake(reply);
+        assert_eq!(response.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(socket.read().unwrap(), Message::text("Hi"));
     }
 }
