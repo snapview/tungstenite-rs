@@ -63,6 +63,10 @@ pub struct WebSocketConfig {
     /// It is often more optimal to allow them to buffer a little, hence the default value.
     ///
     /// Note: [`flush`](WebSocket::flush) will always fully write the buffer regardless.
+    ///
+    /// Note: A buffer that a message grew past twice this size, or 8 KiB if that is more,
+    /// is released once it has been written out. So a larger message holds its buffer only
+    /// while it is being written.
     pub write_buffer_size: usize,
     /// The max size of the write buffer in bytes. Setting this can provide backpressure
     /// in the case the write buffer is filling up due to write errors.

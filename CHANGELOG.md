@@ -2,6 +2,8 @@
 * Optimise write performance particularly for partial buffer writes.
 * Add inlining hints to improve read performance.
 * Fix client handshakes for WebSocket URLs with a query string and no path.
+* Release the write buffer once it has been written out if a message grew it past twice
+  `write_buffer_size` (or 8 KiB), instead of keeping it until the connection closes.
 
 # 0.30.0
 
