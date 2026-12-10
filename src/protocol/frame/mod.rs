@@ -24,6 +24,10 @@ use std::io::{self, Cursor, Error as IoError, ErrorKind as IoErrorKind, Read, Wr
 /// Read buffer size used for `FrameSocket`.
 const READ_BUF_LEN: usize = 128 * 1024;
 
+/// Write buffer capacity kept after a write whatever the write buffer size, so that
+/// a write buffer size of `0` does not allocate anew for every small frame.
+const MIN_OUT_BUFFER_KEEP_LEN: usize = 8 * 1024;
+
 /// A reader and writer for WebSocket frames.
 #[derive(Debug)]
 pub struct FrameSocket<Stream> {
@@ -115,6 +119,9 @@ pub(super) struct FrameCodec {
     /// Setting this to non-zero will buffer small writes from hitting
     /// the stream.
     out_buffer_write_len: usize,
+    /// Whether `out_buffer` grew past what batching needs, so that it is
+    /// released once written out.
+    out_buffer_oversized: bool,
     /// Header and remaining size of the incoming packet being processed.
     header: Option<(FrameHeader, u64)>,
 }
@@ -128,6 +135,7 @@ impl FrameCodec {
             out_buffer: <_>::default(),
             max_out_buffer_len: usize::MAX,
             out_buffer_write_len: 0,
+            out_buffer_oversized: false,
             header: None,
         }
     }
@@ -142,6 +150,7 @@ impl FrameCodec {
             out_buffer: <_>::default(),
             max_out_buffer_len: usize::MAX,
             out_buffer_write_len: 0,
+            out_buffer_oversized: false,
             header: None,
         }
     }
@@ -260,6 +269,12 @@ impl FrameCodec {
         self.out_buffer.reserve(frame.len());
         frame.format_into_buf(&mut self.out_buffer);
 
+        // Batching alone can grow the buffer to about twice `out_buffer_write_len`, and the
+        // next batch needs that again. Past that, a large frame grew it. Note it here: once
+        // partial writes have advanced the buffer, its capacity no longer shows the allocation.
+        let keep_len = self.out_buffer_write_len.saturating_mul(2).max(MIN_OUT_BUFFER_KEEP_LEN);
+        self.out_buffer_oversized |= self.out_buffer.capacity() > keep_len;
+
         if self.out_buffer.len() > self.out_buffer_write_len {
             self.write_out_buffer(stream)
         } else {
@@ -293,7 +308,19 @@ impl FrameCodec {
             }
         }
 
+        if self.out_buffer_oversized {
+            self.release_out_buffer();
+        }
+
         Ok(())
+    }
+
+    /// Gives up a written-out buffer that a large frame grew, rather than holding it until the
+    /// connection closes. The next frame allocates a buffer as a new connection does.
+    #[cold]
+    fn release_out_buffer(&mut self) {
+        self.out_buffer = BytesMut::new();
+        self.out_buffer_oversized = false;
     }
 }
 
@@ -307,7 +334,7 @@ mod tests {
 
     use super::{
         coding::{Data, OpCode},
-        Frame, FrameSocket,
+        Frame, FrameCodec, FrameSocket, READ_BUF_LEN,
     };
 
     use std::io::{self, Cursor};
@@ -401,6 +428,61 @@ mod tests {
         while sock.flush().no_block().unwrap().is_none() {}
 
         assert_eq!(sock.into_inner().0.wire, expected);
+    }
+
+    #[test]
+    fn write_buffer_released_after_large_frame() {
+        const WRITE_LEN: usize = 128 * 1024;
+        let mut codec = FrameCodec::new(READ_BUF_LEN);
+        codec.set_out_buffer_write_len(WRITE_LEN);
+        let mut stream = Vec::new();
+
+        let large = Frame::message(vec![2; 1024 * 1024], OpCode::Data(Data::Binary), true);
+        codec.buffer_frame(&mut stream, large).unwrap();
+        codec.write_out_buffer(&mut stream).unwrap();
+
+        assert_eq!(stream.len(), 10 + 1024 * 1024);
+        assert_eq!(codec.out_buffer.capacity(), 0, "write buffer kept after a 1 MiB frame");
+    }
+
+    #[test]
+    fn write_buffer_released_after_large_frame_in_partial_writes() {
+        let large = || Frame::message(vec![3; 64 * 1024], OpCode::Data(Data::Binary), true);
+        let mut expected = Vec::new();
+        large().format(&mut expected).unwrap();
+
+        let mut sock = FrameSocket::new(TrickleWrite::default());
+        sock.write(large()).no_block().unwrap();
+        while sock.flush().no_block().unwrap().is_none() {}
+
+        assert_eq!(sock.codec.out_buffer.capacity(), 0, "write buffer kept after a 64 KiB frame");
+        assert_eq!(sock.into_inner().0.wire, expected);
+    }
+
+    #[test]
+    fn write_buffer_kept_for_small_frames() {
+        // Batching grows the buffer past the write buffer size, and each batch needs that again.
+        const WRITE_LEN: usize = 16 * 1024;
+        let mut codec = FrameCodec::new(READ_BUF_LEN);
+        codec.set_out_buffer_write_len(WRITE_LEN);
+        let mut stream = Vec::new();
+        for _ in 0..100 {
+            let frame = Frame::message(vec![4; 996], OpCode::Data(Data::Binary), true);
+            codec.buffer_frame(&mut stream, frame).unwrap();
+        }
+        codec.write_out_buffer(&mut stream).unwrap();
+        assert_eq!(stream.len(), 100 * 1000);
+        assert!(
+            codec.out_buffer.capacity() > WRITE_LEN,
+            "batching released the capacity it needs: {} bytes left",
+            codec.out_buffer.capacity()
+        );
+
+        // A write buffer size of 0 writes each frame at once, and keeps a small frame's
+        // capacity for the next one.
+        let mut sock = FrameSocket::new(Vec::new());
+        sock.send(Frame::message(vec![5; 100], OpCode::Data(Data::Binary), true)).unwrap();
+        assert!(sock.codec.out_buffer.capacity() >= 102);
     }
 
     #[test]
