@@ -111,13 +111,10 @@ impl<S: Read + Write> HandshakeRole for ClientHandshake<S> {
 /// Verifies and generates a client WebSocket request from the original request and extracts a WebSocket key from it.
 pub fn generate_request(mut request: Request) -> Result<(Vec<u8>, String)> {
     let mut req = Vec::new();
-    write!(
-        req,
-        "GET {path} {version}\r\n",
-        path = request.uri().path_and_query().ok_or(Error::Url(UrlError::NoPathOrQuery))?.as_str(),
-        version = version_as_str(request.version())?,
-    )
-    .unwrap();
+    let path = request.uri().path_and_query().ok_or(Error::Url(UrlError::NoPathOrQuery))?.as_str();
+    let root = if path.starts_with('?') { "/" } else { "" };
+    write!(req, "GET {root}{path} {version}\r\n", version = version_as_str(request.version())?,)
+        .unwrap();
 
     // Headers that must be present in a correct request.
     const KEY_HEADERNAME: &str = "Sec-WebSocket-Key";
@@ -390,6 +387,26 @@ mod tests {
         let (request, key) = generate_request(request).unwrap();
         let correct = construct_expected("localhost:9001", &key);
         assert_eq!(&request[..], &correct[..]);
+    }
+
+    #[test]
+    fn request_formatting_with_query_and_optional_path() {
+        for scheme in ["ws", "wss"] {
+            for (suffix, target) in [
+                ("?token=value", "/?token=value"),
+                ("?", "/?"),
+                ("?a=%2F&b=c+d", "/?a=%2F&b=c+d"),
+                ("", "/"),
+                ("/?token=value", "/?token=value"),
+                ("/path?token=value", "/path?token=value"),
+            ] {
+                let uri = format!("{scheme}://example.com{suffix}");
+                let request = uri.as_str().into_client_request().unwrap();
+                let (request, _) = generate_request(request).unwrap();
+                let request_line = request.split(|byte| *byte == b'\r').next().unwrap();
+                assert_eq!(request_line, format!("GET {target} HTTP/1.1").as_bytes(), "{uri}");
+            }
+        }
     }
 
     #[test]
