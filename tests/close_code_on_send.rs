@@ -63,7 +63,6 @@ fn close_with_forbidden_number_in_any_variant_fails() {
         CloseCode::Library(1004),
         CloseCode::Library(1005),
         CloseCode::Iana(1006),
-        CloseCode::Library(1014),
         CloseCode::Library(1015),
         CloseCode::Library(2999),
         CloseCode::Iana(5000),
@@ -89,7 +88,7 @@ fn send_close_message_with_1006_fails_and_sends_nothing() {
 
 #[test]
 fn close_with_allowed_code_sends_it() {
-    for code in [1000, 1003, 1007, 1013, 3000, 4999] {
+    for code in [1000, 1003, 1007, 1014, 3000, 4999] {
         let mut ws = server();
 
         ws.close(close_frame(code.into())).unwrap();

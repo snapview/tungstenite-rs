@@ -188,7 +188,7 @@ pub enum CloseCode {
 }
 
 impl CloseCode {
-    /// Check if this CloseCode is allowed in a close frame: 1000-1003, 1007-1013, or 3000-4999.
+    /// Check if this CloseCode is allowed in a close frame: 1000-1003, 1007-1014, or 3000-4999.
     ///
     /// The check uses the numeric code, so `Library(1005)` is not allowed.
     pub fn is_allowed(self) -> bool {
