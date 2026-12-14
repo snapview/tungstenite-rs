@@ -3,6 +3,7 @@
 * Add inlining hints to improve read performance.
 * Fix client handshakes for WebSocket URLs with a query string and no path.
 * Drop sensitive headers (`Authorization`, `Cookie`, `Proxy-Authorization`, ...) when `connect` follows a redirect to a different origin.
+* Refresh the `Host` header and the `Sec-WebSocket-Key` nonce on every redirect hop followed by `connect`.
 
 # 0.30.0
 

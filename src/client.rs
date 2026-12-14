@@ -109,6 +109,10 @@ pub fn connect_with_config<Req: IntoClientRequest>(
                             parts.headers.remove(header);
                         }
                     }
+                    // Each hop is a separate opening handshake, so it has to carry the
+                    // authority it is actually sent to and a nonce of its own (RFC 6455 s4.1).
+                    parts.headers.insert("host", host_header(&new_uri)?.parse()?);
+                    parts.headers.insert("sec-websocket-key", generate_key().parse()?);
                     uri = new_uri;
                     debug!("Redirecting to {uri:?}");
                     continue;
@@ -140,6 +144,18 @@ pub fn connect<Req: IntoClientRequest>(
     request: Req,
 ) -> Result<(WebSocket<MaybeTlsStream<TcpStream>>, Response)> {
     connect_with_config(request, None, 3)
+}
+
+/// The `Host` header value for `uri`: its authority with any userinfo stripped.
+fn host_header(uri: &Uri) -> Result<&str> {
+    let authority = uri.authority().ok_or(Error::Url(UrlError::NoHostName))?.as_str();
+    let host = authority.split_once('@').map_or(authority, |(_, host)| host);
+
+    if host.is_empty() {
+        return Err(Error::Url(UrlError::EmptyHostName));
+    }
+
+    Ok(host)
 }
 
 /// Whether two URIs share the same origin (scheme, host and effective port).
@@ -250,15 +266,7 @@ impl IntoClientRequest for &Uri {
 
 impl IntoClientRequest for Uri {
     fn into_client_request(self) -> Result<Request> {
-        let authority = self.authority().ok_or(Error::Url(UrlError::NoHostName))?.as_str();
-        let host = authority
-            .find('@')
-            .map(|idx| authority.split_at(idx + 1).1)
-            .unwrap_or_else(|| authority);
-
-        if host.is_empty() {
-            return Err(Error::Url(UrlError::EmptyHostName));
-        }
+        let host = host_header(&self)?.to_owned();
 
         let req = Request::builder()
             .method("GET")
