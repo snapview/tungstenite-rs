@@ -1,4 +1,5 @@
 # Unreleased (0.30.1)
+* Reply to pings while waiting for the peer’s close frame.
 * Optimise write performance particularly for partial buffer writes.
 * Add inlining hints to improve read performance.
 * Fix client handshakes for WebSocket URLs with a query string and no path.
