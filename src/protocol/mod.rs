@@ -667,10 +667,7 @@ impl WebSocketContext {
                     }
                     OpCtl::Ping => {
                         let data = frame.into_payload();
-                        // No ping processing after we sent a close frame.
-                        if self.state.is_active() {
-                            self.set_additional(Frame::pong(data.clone()));
-                        }
+                        self.set_additional(Frame::pong(data.clone()));
                         Ok(Some(Message::Ping(data)))
                     }
                     OpCtl::Pong => Ok(Some(Message::Pong(frame.into_payload()))),
@@ -869,6 +866,21 @@ mod tests {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.0.read(buf)
         }
+    }
+
+    #[test]
+    fn reply_to_ping_while_waiting_for_close() {
+        // A masked Ping with a zero mask and payload "abc".
+        let ping = vec![0x89, 0x83, 0, 0, 0, 0, b'a', b'b', b'c'];
+        let mut socket =
+            WebSocket::from_partially_read(Cursor::new(Vec::new()), ping, Role::Server, None);
+
+        socket.close(None).unwrap();
+        assert_eq!(socket.read().unwrap(), Message::Ping("abc".into()));
+        socket.flush().unwrap();
+
+        // The server sent Close followed by a Pong with the same payload.
+        assert_eq!(socket.get_ref().get_ref(), b"\x88\x00\x8a\x03abc");
     }
 
     #[test]
