@@ -2,13 +2,23 @@
 
 use bytes::Buf;
 use log::*;
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 
 use crate::{
     error::{Error, ProtocolError, Result},
     util::NonBlockingResult,
     ReadBuffer,
 };
+
+// Interrupted means no progress was made. Leave WouldBlock to the handshake state machine.
+fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
 
 /// A generic handshake state machine.
 #[derive(Debug)]
@@ -42,7 +52,7 @@ impl<Stream: Read + Write> HandshakeMachine<Stream> {
         trace!("Doing handshake round.");
         match self.state {
             HandshakeState::Reading(mut buf, mut attack_check) => {
-                let read = buf.read_from(&mut self.stream).no_block()?;
+                let read = retry_interrupted(|| buf.read_from(&mut self.stream)).no_block()?;
                 match read {
                     Some(0) => Err(Error::Protocol(ProtocolError::HandshakeIncomplete)),
                     Some(count) => {
@@ -72,7 +82,9 @@ impl<Stream: Read + Write> HandshakeMachine<Stream> {
             }
             HandshakeState::Writing(mut buf) => {
                 assert!(buf.has_remaining());
-                if let Some(size) = self.stream.write(Buf::chunk(&buf)).no_block()? {
+                if let Some(size) =
+                    retry_interrupted(|| self.stream.write(Buf::chunk(&buf))).no_block()?
+                {
                     assert!(size > 0);
                     buf.advance(size);
                     Ok(if buf.has_remaining() {
@@ -93,13 +105,15 @@ impl<Stream: Read + Write> HandshakeMachine<Stream> {
                     }))
                 }
             }
-            HandshakeState::Flushing => Ok(match self.stream.flush().no_block()? {
-                Some(()) => RoundResult::StageFinished(StageResult::DoneWriting(self.stream)),
-                None => RoundResult::WouldBlock(HandshakeMachine {
-                    state: HandshakeState::Flushing,
-                    ..self
-                }),
-            }),
+            HandshakeState::Flushing => {
+                Ok(match retry_interrupted(|| self.stream.flush()).no_block()? {
+                    Some(()) => RoundResult::StageFinished(StageResult::DoneWriting(self.stream)),
+                    None => RoundResult::WouldBlock(HandshakeMachine {
+                        state: HandshakeState::Flushing,
+                        ..self
+                    }),
+                })
+            }
         }
     }
 }
