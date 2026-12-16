@@ -1,4 +1,5 @@
 # Unreleased (0.30.1)
+* Retry interrupted reads, writes and flushes during WebSocket handshakes.
 * Optimise write performance particularly for partial buffer writes.
 * Add inlining hints to improve read performance.
 * Fix client handshakes for WebSocket URLs with a query string and no path.
