@@ -99,6 +99,11 @@ where
     }
 }
 
+/// `in_buffer` is replaced after a frame is split off if its capacity was above
+/// both this and twice `in_buf_max_read`, so that one large frame's allocation
+/// isn't held until the connection closes.
+const SHRINK_THRESHOLD: usize = 64 * 1024;
+
 /// A codec for WebSocket frames.
 #[derive(Debug)]
 pub(super) struct FrameCodec {
@@ -197,7 +202,26 @@ impl FrameCodec {
             if let Some((_, len)) = &self.header {
                 let len = *len as usize;
                 if len <= self.in_buffer.len() {
-                    break self.in_buffer.split_to(len);
+                    // Take the capacity before the split. Afterwards it only
+                    // counts the tail.
+                    let capacity = self.in_buffer.capacity();
+                    let payload = self.in_buffer.split_to(len);
+                    // The tail shares the frame's allocation and later reserves
+                    // reclaim it whole, so after a large frame it would stay
+                    // allocated until the connection closes. Copy the leftover
+                    // bytes into a fresh buffer, so the old one is freed once
+                    // the payload is dropped. Up to twice `in_buf_max_read` is
+                    // kept, as `bytes` doubles a full buffer by itself. A longer
+                    // leftover (see `from_partially_read`) is left to drain
+                    // first, or every frame in it would copy the rest again.
+                    if capacity > self.in_buf_max_read.saturating_mul(2).max(SHRINK_THRESHOLD)
+                        && self.in_buffer.len() < self.in_buf_max_read
+                    {
+                        let mut fresh = BytesMut::with_capacity(self.in_buf_max_read);
+                        fresh.extend_from_slice(&self.in_buffer);
+                        self.in_buffer = fresh;
+                    }
+                    break payload;
                 }
             }
 
@@ -307,7 +331,7 @@ mod tests {
 
     use super::{
         coding::{Data, OpCode},
-        Frame, FrameSocket,
+        Frame, FrameCodec, FrameSocket,
     };
 
     use std::io::{self, Cursor};
@@ -433,5 +457,54 @@ mod tests {
             sock.read(None),
             Err(Error::Capacity(CapacityError::MessageTooLong { size: 5, max_size: usize::MAX }))
         ));
+    }
+
+    #[test]
+    fn read_buffer_shrinks_after_large_frame() {
+        fn push_frame(out: &mut Vec<u8>, len: usize) {
+            out.push(0x82);
+            if len < 126 {
+                out.push(len as u8);
+            } else if len <= 0xffff {
+                out.push(126);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            } else {
+                out.push(127);
+                out.extend_from_slice(&(len as u64).to_be_bytes());
+            }
+            out.resize(out.len() + len, 0xab);
+        }
+
+        const IN_BUF: usize = 16 * 1024;
+        const BIG: usize = 8 * 1024 * 1024;
+        const SMALL: usize = 1024;
+        const SMALL_COUNT: usize = 64;
+        let limit = IN_BUF.max(super::SHRINK_THRESHOLD) + 16 * 1024;
+
+        let mut raw = Vec::new();
+        push_frame(&mut raw, BIG);
+        for _ in 0..SMALL_COUNT {
+            push_frame(&mut raw, SMALL);
+        }
+        let mut stream = Cursor::new(raw);
+        let mut codec = FrameCodec::new(IN_BUF);
+
+        let big = codec.read_frame(&mut stream, None, false, true).unwrap().unwrap();
+        assert_eq!(big.into_payload().len(), BIG);
+        assert!(codec.in_buffer.capacity() <= limit, "capacity {}", codec.in_buffer.capacity());
+
+        // The small frames make the codec reserve again, which would reclaim
+        // the large allocation if `in_buffer` still pointed into it.
+        for i in 0..SMALL_COUNT {
+            let frame = codec.read_frame(&mut stream, None, false, true).unwrap().unwrap();
+            assert_eq!(frame.into_payload().len(), SMALL);
+            assert!(
+                codec.in_buffer.capacity() <= limit,
+                "after small frame {i}: capacity {} > {limit}",
+                codec.in_buffer.capacity()
+            );
+        }
+        assert!(codec.read_frame(&mut stream, None, false, true).unwrap().is_none());
+        assert!(codec.in_buffer.capacity() <= limit, "capacity {}", codec.in_buffer.capacity());
     }
 }
