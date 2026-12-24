@@ -251,7 +251,9 @@ impl<Stream: Read + Write> WebSocket<Stream> {
     ///
     /// # Closing the connection
     /// When the remote endpoint decides to close the connection this will return
-    /// the close message with an optional close frame.
+    /// the close message with an optional close frame. A forbidden close code
+    /// returns [`ProtocolError::InvalidCloseSequence`]. If the peer initiated the
+    /// handshake, call [`flush`](Self::flush) to send the queued protocol error reply.
     ///
     /// You should continue calling [`read`](Self::read), [`write`](Self::write) or
     /// [`flush`](Self::flush) to drive the reply to the close frame until [`Error::ConnectionClosed`]
@@ -661,7 +663,7 @@ impl WebSocketContext {
                     _ if frame.payload().len() > 125 => {
                         Err(Error::Protocol(ProtocolError::ControlFrameTooBig))
                     }
-                    OpCtl::Close => Ok(self.do_close(frame.into_close()?).map(Message::Close)),
+                    OpCtl::Close => self.do_close(frame.into_close()?),
                     OpCtl::Reserved(i) => {
                         Err(Error::Protocol(ProtocolError::UnknownControlFrameType(i)))
                     }
@@ -713,42 +715,34 @@ impl WebSocketContext {
         } // match opcode
     }
 
-    /// Received a close frame. Tells if we need to return a close frame to the user.
-    #[allow(clippy::option_option)]
-    fn do_close(&mut self, close: Option<CloseFrame>) -> Option<Option<CloseFrame>> {
+    /// Handle the closing handshake before reporting an invalid peer code.
+    fn do_close(&mut self, close: Option<CloseFrame>) -> Result<Option<Message>> {
         debug!("Received close frame: {close:?}");
+        let invalid = close.as_ref().is_some_and(|frame| !frame.code.is_allowed());
         match self.state {
             WebSocketState::Active => {
                 self.state = WebSocketState::ClosedByPeer;
-
-                let close = close.map(|frame| {
-                    if !frame.code.is_allowed() {
-                        CloseFrame {
-                            code: CloseCode::Protocol,
-                            reason: Utf8Bytes::from_static("Protocol violation"),
-                        }
-                    } else {
-                        frame
-                    }
-                });
-
-                let reply = Frame::close(close.clone());
+                let reply = if invalid {
+                    Some(CloseFrame {
+                        code: CloseCode::Protocol,
+                        reason: Utf8Bytes::from_static("Protocol violation"),
+                    })
+                } else {
+                    close.clone()
+                };
+                let reply = Frame::close(reply);
                 debug!("Replying to close with {reply:?}");
                 self.set_additional(reply);
-
-                Some(close)
             }
-            WebSocketState::ClosedByPeer | WebSocketState::CloseAcknowledged => {
-                // It is already closed, just ignore.
-                None
-            }
-            WebSocketState::ClosedByUs => {
-                // We received a reply.
-                self.state = WebSocketState::CloseAcknowledged;
-                Some(close)
-            }
+            WebSocketState::ClosedByPeer | WebSocketState::CloseAcknowledged => return Ok(None),
+            WebSocketState::ClosedByUs => self.state = WebSocketState::CloseAcknowledged,
             WebSocketState::Terminated => unreachable!(),
         }
+
+        if invalid {
+            return Err(Error::Protocol(ProtocolError::InvalidCloseSequence));
+        }
+        Ok(Some(Message::Close(close)))
     }
 
     /// Write a single frame into the write-buffer.
@@ -850,7 +844,7 @@ impl<T> CheckConnectionReset for Result<T> {
 #[cfg(test)]
 mod tests {
     use super::{Message, Role, WebSocket, WebSocketConfig};
-    use crate::error::{CapacityError, Error};
+    use crate::error::{CapacityError, Error, ProtocolError};
 
     use std::{io, io::Cursor};
 
@@ -869,6 +863,49 @@ mod tests {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.0.read(buf)
         }
+    }
+
+    #[test]
+    fn invalid_peer_close() {
+        // Masked Close with the reserved status code 1005 and a zero mask.
+        let incoming = vec![0x88, 0x82, 0, 0, 0, 0, 0x03, 0xed];
+        for initiated in [false, true] {
+            let mut socket = WebSocket::from_partially_read(
+                Cursor::new(Vec::new()),
+                incoming.clone(),
+                Role::Server,
+                None,
+            );
+            if initiated {
+                socket.close(None).unwrap();
+            }
+            assert!(matches!(
+                socket.read(),
+                Err(Error::Protocol(ProtocolError::InvalidCloseSequence))
+            ));
+            assert!(!socket.can_read());
+            assert!(matches!(socket.flush(), Err(Error::ConnectionClosed)));
+            let wire = socket.get_ref().get_ref();
+            if initiated {
+                assert_eq!(wire, &[0x88, 0]);
+            } else {
+                assert_eq!(&wire[..4], &[0x88, 20, 0x03, 0xea]);
+                assert_eq!(&wire[4..], b"Protocol violation");
+            }
+        }
+    }
+
+    #[test]
+    fn genuine_protocol_close() {
+        let mut incoming = vec![0x88, 20, 0x03, 0xea];
+        incoming.extend_from_slice(b"Protocol violation");
+        let mut socket =
+            WebSocket::from_raw_socket(WriteMoc(Cursor::new(incoming)), Role::Client, None);
+        let Message::Close(Some(frame)) = socket.read().unwrap() else {
+            panic!("expected the peer's close frame");
+        };
+        assert_eq!(frame.code, super::CloseCode::Protocol);
+        assert_eq!(frame.reason, "Protocol violation");
     }
 
     #[test]
