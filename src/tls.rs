@@ -132,11 +132,13 @@ mod encryption {
                                 root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
                             }
 
-                            Arc::new(
-                                ClientConfig::builder()
-                                    .with_root_certificates(root_store)
-                                    .with_no_client_auth(),
-                            )
+                            // The replacement needs an explicit `CryptoProvider`. Only this
+                            // constructor falls back to the one that the rustls features select.
+                            #[allow(deprecated)]
+                            let config = ClientConfig::builder()
+                                .with_root_certificates(root_store)
+                                .with_no_client_auth();
+                            Arc::new(config)
                         }
                     };
                     let domain = ServerName::try_from(domain)
