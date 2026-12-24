@@ -14,7 +14,10 @@ pub use self::{
 
 use crate::{
     error::{CapacityError, Error, ProtocolError, Result},
-    protocol::frame::mask::apply_mask,
+    protocol::frame::{
+        coding::{Data as OpData, OpCode},
+        mask::apply_mask,
+    },
     Message,
 };
 use bytes::{Buf, BytesMut};
@@ -66,7 +69,7 @@ where
 {
     /// Read a frame from stream.
     pub fn read(&mut self, max_size: Option<usize>) -> Result<Option<Frame>> {
-        self.codec.read_frame(&mut self.stream, max_size, false, true)
+        self.codec.read_frame(&mut self.stream, max_size, false, true, true)
     }
 }
 
@@ -164,6 +167,7 @@ impl FrameCodec {
         max_size: Option<usize>,
         unmask: bool,
         accept_unmasked: bool,
+        expecting_continuation: bool,
     ) -> Result<Option<Frame>> {
         let max_size = max_size.unwrap_or(usize::MAX);
 
@@ -174,7 +178,14 @@ impl FrameCodec {
                 let advanced = cursor.position();
                 bytes::Buf::advance(&mut self.in_buffer, advanced as _);
 
-                if let Some((_, len)) = &self.header {
+                if let Some((header, len)) = &self.header {
+                    // Reject a continuation frame outside a fragmented message
+                    // before the frame size limit can mask the protocol error.
+                    if !expecting_continuation
+                        && matches!(header.opcode, OpCode::Data(OpData::Continue))
+                    {
+                        return Err(Error::Protocol(ProtocolError::UnexpectedContinueFrame));
+                    }
                     // Enforce frame size limit early. Compare in u64 before
                     // narrowing so a length above usize::MAX can't wrap on
                     // 32-bit/wasm32 targets and slip past the check.

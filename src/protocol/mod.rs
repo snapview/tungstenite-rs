@@ -615,6 +615,7 @@ impl WebSocketContext {
                 self.config.max_frame_size,
                 matches!(self.role, Role::Server),
                 self.config.accept_unmasked_frames,
+                self.incomplete.is_some() || !self.state.can_read(),
             )
             .check_connection_reset(self.state)?
         {
@@ -850,7 +851,7 @@ impl<T> CheckConnectionReset for Result<T> {
 #[cfg(test)]
 mod tests {
     use super::{Message, Role, WebSocket, WebSocketConfig};
-    use crate::error::{CapacityError, Error};
+    use crate::error::{CapacityError, Error, ProtocolError};
 
     use std::{io, io::Cursor};
 
@@ -897,6 +898,19 @@ mod tests {
         assert!(matches!(
             socket.read(),
             Err(Error::Capacity(CapacityError::MessageTooLong { size: 13, max_size: 10 }))
+        ));
+    }
+
+    #[test]
+    fn unexpected_continue_frame_reported_before_size_limit() {
+        // FIN=0, opcode=0 (continuation), masked, 64-bit length far above max_frame_size.
+        let incoming = Cursor::new(vec![
+            0x00, 0xff, 0x4a, 0x55, 0x4e, 0x4b, 0x4a, 0x55, 0x4e, 0x4b, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        let mut socket = WebSocket::from_raw_socket(WriteMoc(incoming), Role::Server, None);
+        assert!(matches!(
+            socket.read(),
+            Err(Error::Protocol(ProtocolError::UnexpectedContinueFrame))
         ));
     }
 
