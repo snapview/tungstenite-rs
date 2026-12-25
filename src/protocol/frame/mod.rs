@@ -99,9 +99,10 @@ where
     }
 }
 
-/// `in_buffer` is replaced after a frame is split off if its capacity was above
-/// both this and twice `in_buf_max_read`, so that one large frame's allocation
-/// isn't held until the connection closes.
+/// Lower bound for the read buffer capacity above which `in_buffer` counts
+/// as oversized. The limit is the larger of this and four times `in_buf_max_read`:
+/// with full reads, `bytes` grows a busy buffer of small frames to up to that
+/// size by itself, and such a buffer shouldn't be replaced at every gap.
 const SHRINK_THRESHOLD: usize = 64 * 1024;
 
 /// A codec for WebSocket frames.
@@ -110,6 +111,11 @@ pub(super) struct FrameCodec {
     /// Buffer to read data from the stream.
     in_buffer: BytesMut,
     in_buf_max_read: usize,
+    /// Whether `in_buffer`'s capacity right after a reserve was past the shrink
+    /// limit. If so, it is replaced with a buffer of `in_buf_max_read` when a
+    /// frame completes and no further frame header is buffered, so that a large
+    /// frame's allocation isn't held until the connection closes.
+    in_buffer_oversized: bool,
     /// Buffer to send packets to the network.
     out_buffer: BytesMut,
     /// Capacity limit for `out_buffer`.
@@ -130,6 +136,7 @@ impl FrameCodec {
         Self {
             in_buffer: BytesMut::with_capacity(in_buf_len),
             in_buf_max_read: in_buf_len.max(FrameHeader::MAX_SIZE),
+            in_buffer_oversized: false,
             out_buffer: <_>::default(),
             max_out_buffer_len: usize::MAX,
             out_buffer_write_len: 0,
@@ -144,10 +151,29 @@ impl FrameCodec {
         Self {
             in_buffer,
             in_buf_max_read: min_in_buf_len.max(FrameHeader::MAX_SIZE),
+            in_buffer_oversized: false,
             out_buffer: <_>::default(),
             max_out_buffer_len: usize::MAX,
             out_buffer_write_len: 0,
             header: None,
+        }
+    }
+
+    /// Whether `in_buffer` starts with a complete frame header. An invalid
+    /// header counts as complete; it is reported when the frame is read.
+    fn next_header_buffered(&self) -> bool {
+        let mut cursor = Cursor::new(&self.in_buffer[..]);
+        !matches!(FrameHeader::parse(&mut cursor), Ok(None))
+    }
+
+    /// Marks `in_buffer` as oversized if its capacity is past the shrink limit.
+    /// Called right after each reserve in `read_frame`, which may grow or reclaim the
+    /// allocation; later splits and advances shrink the reported capacity while
+    /// the allocation stays.
+    fn note_in_buffer_growth(&mut self) {
+        let limit = self.in_buf_max_read.saturating_mul(4).max(SHRINK_THRESHOLD);
+        if self.in_buffer.capacity() > limit {
+            self.in_buffer_oversized = true;
         }
     }
 
@@ -197,29 +223,26 @@ impl FrameCodec {
                 } else {
                     self.in_buffer.reserve(FrameHeader::MAX_SIZE);
                 }
+                self.note_in_buffer_growth();
             }
 
             if let Some((_, len)) = &self.header {
                 let len = *len as usize;
                 if len <= self.in_buffer.len() {
-                    // Take the capacity before the split. Afterwards it only
-                    // counts the tail.
-                    let capacity = self.in_buffer.capacity();
                     let payload = self.in_buffer.split_to(len);
-                    // The tail shares the frame's allocation and later reserves
-                    // reclaim it whole, so after a large frame it would stay
-                    // allocated until the connection closes. Copy the leftover
-                    // bytes into a fresh buffer, so the old one is freed once
-                    // the payload is dropped. Up to twice `in_buf_max_read` is
-                    // kept, as `bytes` doubles a full buffer by itself. A longer
-                    // leftover (see `from_partially_read`) is left to drain
-                    // first, or every frame in it would copy the rest again.
-                    if capacity > self.in_buf_max_read.saturating_mul(2).max(SHRINK_THRESHOLD)
-                        && self.in_buffer.len() < self.in_buf_max_read
-                    {
+                    // The tail shares an oversized allocation and later reserves
+                    // can reclaim it whole, so it could stay allocated until the
+                    // connection closes. Once the buffered frames run out, copy
+                    // the few bytes left (less than a header) into a fresh
+                    // buffer, so the old one is freed once the payloads read
+                    // from it are dropped. While more frames are buffered it is
+                    // kept, and a later reserve reuses it if their payloads have
+                    // been dropped by then.
+                    if self.in_buffer_oversized && !self.next_header_buffered() {
                         let mut fresh = BytesMut::with_capacity(self.in_buf_max_read);
                         fresh.extend_from_slice(&self.in_buffer);
                         self.in_buffer = fresh;
+                        self.in_buffer_oversized = false;
                     }
                     break payload;
                 }
@@ -459,52 +482,167 @@ mod tests {
         ));
     }
 
+    /// Appends an unmasked binary frame with a `len` byte payload.
+    fn push_frame(out: &mut Vec<u8>, len: usize) {
+        out.push(0x82);
+        if len < 126 {
+            out.push(len as u8);
+        } else if len <= 0xffff {
+            out.push(126);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            out.push(127);
+            out.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        out.resize(out.len() + len, 0xab);
+    }
+
     #[test]
     fn read_buffer_shrinks_after_large_frame() {
-        fn push_frame(out: &mut Vec<u8>, len: usize) {
-            out.push(0x82);
-            if len < 126 {
-                out.push(len as u8);
-            } else if len <= 0xffff {
-                out.push(126);
-                out.extend_from_slice(&(len as u16).to_be_bytes());
-            } else {
-                out.push(127);
-                out.extend_from_slice(&(len as u64).to_be_bytes());
-            }
-            out.resize(out.len() + len, 0xab);
-        }
-
         const IN_BUF: usize = 16 * 1024;
         const BIG: usize = 8 * 1024 * 1024;
         const SMALL: usize = 1024;
         const SMALL_COUNT: usize = 64;
-        let limit = IN_BUF.max(super::SHRINK_THRESHOLD) + 16 * 1024;
+        let limit = (4 * IN_BUF).max(super::SHRINK_THRESHOLD);
 
         let mut raw = Vec::new();
         push_frame(&mut raw, BIG);
+        let mut sock = FrameSocket { stream: Cursor::new(raw), codec: FrameCodec::new(IN_BUF) };
+
+        // Once the read buffer stops sharing the frame's allocation, the
+        // payload is its only owner, so dropping it frees the allocation.
+        let big = sock.read(None).unwrap().unwrap().into_payload();
+        assert_eq!(big.len(), BIG);
+        assert!(big.is_unique(), "the read buffer still shares the large frame's allocation");
+        drop(big);
+        assert!(sock.read(None).unwrap().is_none());
+
+        // Frames that arrive later must not grow the buffer back to its old size.
         for _ in 0..SMALL_COUNT {
-            push_frame(&mut raw, SMALL);
+            push_frame(sock.get_mut().get_mut(), SMALL);
         }
-        let mut stream = Cursor::new(raw);
-        let mut codec = FrameCodec::new(IN_BUF);
-
-        let big = codec.read_frame(&mut stream, None, false, true).unwrap().unwrap();
-        assert_eq!(big.into_payload().len(), BIG);
-        assert!(codec.in_buffer.capacity() <= limit, "capacity {}", codec.in_buffer.capacity());
-
-        // The small frames make the codec reserve again, which would reclaim
-        // the large allocation if `in_buffer` still pointed into it.
         for i in 0..SMALL_COUNT {
-            let frame = codec.read_frame(&mut stream, None, false, true).unwrap().unwrap();
-            assert_eq!(frame.into_payload().len(), SMALL);
+            let payload = sock.read(None).unwrap().unwrap().into_payload();
+            assert_eq!(payload.len(), SMALL);
+            assert!(!payload.is_unique(), "small frame {i} replaced the buffer again");
             assert!(
-                codec.in_buffer.capacity() <= limit,
+                sock.codec.in_buffer.capacity() <= limit,
                 "after small frame {i}: capacity {} > {limit}",
-                codec.in_buffer.capacity()
+                sock.codec.in_buffer.capacity()
             );
         }
-        assert!(codec.read_frame(&mut stream, None, false, true).unwrap().is_none());
-        assert!(codec.in_buffer.capacity() <= limit, "capacity {}", codec.in_buffer.capacity());
+        assert!(sock.read(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_buffer_kept_while_frames_are_buffered() {
+        const IN_BUF: usize = 16 * 1024;
+        const BIG: usize = 1024 * 1024;
+        const SMALL: usize = 1024;
+        // Each read takes 16 KiB, so each big frame that another frame follows
+        // ends partway through a read, with the next frame's header buffered.
+        let sizes = [BIG, BIG, SMALL, SMALL, BIG];
+        let mut raw = Vec::new();
+        for len in sizes {
+            push_frame(&mut raw, len);
+        }
+        let mut sock = FrameSocket { stream: Cursor::new(raw), codec: FrameCodec::new(IN_BUF) };
+
+        // While another frame is buffered the oversized buffer is kept, so the
+        // payload shares its allocation. The last frame releases it.
+        let mut unique = Vec::new();
+        for len in sizes {
+            let payload = sock.read(None).unwrap().unwrap().into_payload();
+            assert_eq!(payload.len(), len);
+            unique.push(payload.is_unique());
+        }
+        assert!(sock.read(None).unwrap().is_none());
+        assert_eq!(unique, [false, false, false, false, true]);
+    }
+
+    #[test]
+    fn read_buffer_shrinks_after_large_partially_read_part() {
+        const IN_BUF: usize = 16 * 1024;
+        const SMALL: usize = 1024;
+        const COUNT: usize = 400;
+        const FRAME_LEN: usize = SMALL + 4;
+
+        // Spare room in the part means no reserve has to grow it, so its
+        // visible capacity shrinks below the limit as it drains while the
+        // allocation stays the same.
+        let mut part = Vec::with_capacity(COUNT * FRAME_LEN + 4 * 1024);
+        for _ in 0..COUNT {
+            push_frame(&mut part, SMALL);
+        }
+        assert_eq!(part.len(), COUNT * FRAME_LEN);
+        let mut sock = FrameSocket {
+            stream: Cursor::new(Vec::new()),
+            codec: FrameCodec::from_partially_read(part, IN_BUF),
+        };
+
+        // The part is replaced once, after its last frame, not on every frame.
+        let mut unique = Vec::new();
+        for i in 0..COUNT {
+            let payload = sock.read(None).unwrap().unwrap().into_payload();
+            assert_eq!(payload.len(), SMALL);
+            if payload.is_unique() {
+                unique.push(i);
+            }
+        }
+        assert!(sock.read(None).unwrap().is_none());
+        assert_eq!(unique, [COUNT - 1]);
+        assert!(
+            sock.codec.in_buffer.capacity() <= 2 * IN_BUF,
+            "capacity {}",
+            sock.codec.in_buffer.capacity()
+        );
+    }
+
+    #[test]
+    fn read_buffer_release_keeps_partial_header() {
+        for partial in 1..=3 {
+            // A big frame, then only the first bytes of the next frame's header.
+            let mut next = Vec::new();
+            push_frame(&mut next, 300);
+            let mut raw = Vec::new();
+            push_frame(&mut raw, 1024 * 1024);
+            raw.extend_from_slice(&next[..partial]);
+            let mut sock =
+                FrameSocket { stream: Cursor::new(raw), codec: FrameCodec::new(16 * 1024) };
+
+            // The buffer is replaced, and the partial header moves with it.
+            let big = sock.read(None).unwrap().unwrap().into_payload();
+            assert!(big.is_unique(), "partial {partial}: buffer not replaced");
+            assert_eq!(sock.codec.in_buffer.len(), partial);
+            assert!(sock.read(None).unwrap().is_none());
+
+            sock.get_mut().get_mut().extend_from_slice(&next[partial..]);
+            let payload = sock.read(None).unwrap().unwrap().into_payload();
+            assert_eq!(payload.len(), 300);
+            assert!(payload.iter().all(|&b| b == 0xab));
+            assert!(sock.read(None).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn read_buffer_kept_for_busy_small_frames() {
+        // With full reads, a busy stream of small frames grows the buffer to up
+        // to four times the read size. That is not oversized, so the buffer is
+        // never replaced: no payload ends up unique.
+        const IN_BUF: usize = 128 * 1024;
+        const SMALL: usize = 4000;
+        let mut raw = Vec::new();
+        while raw.len() < 1024 * 1024 {
+            push_frame(&mut raw, SMALL);
+        }
+        let mut sock = FrameSocket { stream: Cursor::new(raw), codec: FrameCodec::new(IN_BUF) };
+        let mut frames = 0;
+        while let Some(frame) = sock.read(None).unwrap() {
+            let payload = frame.into_payload();
+            assert_eq!(payload.len(), SMALL);
+            assert!(!payload.is_unique(), "frame {frames} replaced the buffer");
+            frames += 1;
+        }
+        assert!(frames > 200);
     }
 }
