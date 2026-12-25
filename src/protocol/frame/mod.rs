@@ -169,26 +169,25 @@ impl FrameCodec {
 
         let mut payload = loop {
             if self.header.is_none() {
-                let mut cursor = Cursor::new(&mut self.in_buffer);
-                self.header = FrameHeader::parse(&mut cursor)?;
-                let advanced = cursor.position();
-                bytes::Buf::advance(&mut self.in_buffer, advanced as _);
-
-                if let Some((_, len)) = &self.header {
-                    // Enforce frame size limit early. Compare in u64 before
-                    // narrowing so a length above usize::MAX can't wrap on
-                    // 32-bit/wasm32 targets and slip past the check.
-                    if *len > max_size as u64 {
+                let mut cursor = Cursor::new(&self.in_buffer);
+                if let Some((header, len)) = FrameHeader::parse(&mut cursor)? {
+                    // Enforce frame size limit early, before advancing the buffer or storing
+                    // the header, so a subsequent read cannot bypass `max_size` or skip
+                    // reserving capacity for the payload. Compare in u64 before narrowing so
+                    // a length above usize::MAX can't wrap on 32-bit/wasm32 targets.
+                    if len > max_size as u64 {
                         return Err(Error::Capacity(CapacityError::MessageTooLong {
-                            size: *len as usize,
+                            size: len as usize,
                             max_size,
                         }));
                     }
-                    let len = *len as usize;
+                    let advanced = cursor.position();
+                    bytes::Buf::advance(&mut self.in_buffer, advanced as _);
+                    self.header = Some((header, len));
 
                     // Reserve full message length only once, even for multiple
                     // loops or if WouldBlock errors cause multiple fn calls.
-                    self.in_buffer.reserve(len);
+                    self.in_buffer.reserve(len as usize);
                 } else {
                     self.in_buffer.reserve(FrameHeader::MAX_SIZE);
                 }
@@ -420,6 +419,54 @@ mod tests {
             sock.read(Some(5)),
             Err(Error::Capacity(CapacityError::MessageTooLong { size: 7, max_size: 5 }))
         ));
+    }
+
+    #[test]
+    fn size_limit_hit_still_enforced_on_retry() {
+        let raw = Cursor::new(vec![
+            0x82, 0x07, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x82, 0x02, 0xaa, 0xbb,
+        ]);
+        let mut sock = FrameSocket::new(raw);
+
+        assert!(matches!(
+            sock.read(Some(5)),
+            Err(Error::Capacity(CapacityError::MessageTooLong { size: 7, max_size: 5 }))
+        ));
+        assert!(matches!(
+            sock.read(Some(5)),
+            Err(Error::Capacity(CapacityError::MessageTooLong { size: 7, max_size: 5 }))
+        ));
+
+        let frame = sock.read(Some(7)).unwrap().unwrap();
+        assert_eq!(frame.into_payload(), &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07][..]);
+
+        let next = sock.read(Some(5)).unwrap().unwrap();
+        assert_eq!(next.into_payload(), &[0xaa, 0xbb][..]);
+    }
+
+    #[test]
+    fn size_limit_hit_large_frame_retry_and_raise_limit() {
+        let payload = vec![0xab; super::READ_BUF_LEN + 1024];
+        let mut wire = Vec::new();
+        Frame::message(payload.clone(), OpCode::Data(Data::Binary), true)
+            .format(&mut wire)
+            .unwrap();
+
+        let mut sock = FrameSocket::new(Cursor::new(wire));
+
+        assert!(matches!(
+            sock.read(Some(5)),
+            Err(Error::Capacity(CapacityError::MessageTooLong { size, max_size: 5 }))
+                if size == payload.len()
+        ));
+        assert!(matches!(
+            sock.read(Some(5)),
+            Err(Error::Capacity(CapacityError::MessageTooLong { size, max_size: 5 }))
+                if size == payload.len()
+        ));
+
+        let frame = sock.read(Some(payload.len())).unwrap().unwrap();
+        assert_eq!(frame.into_payload(), payload.as_slice());
     }
 
     #[test]
