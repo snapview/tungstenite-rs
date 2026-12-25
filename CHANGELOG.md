@@ -2,6 +2,7 @@
 * Optimise write performance particularly for partial buffer writes.
 * Add inlining hints to improve read performance.
 * Fix client handshakes for WebSocket URLs with a query string and no path.
+* Free the read buffer's allocation after a large frame, once no further frame header is buffered, instead of keeping it until the connection closes.
 
 # 0.30.0
 

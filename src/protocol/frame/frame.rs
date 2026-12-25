@@ -185,10 +185,12 @@ impl FrameHeader {
 
         let mask = if masked {
             let mut mask_bytes = [0u8; 4];
-            if cursor.read(&mut mask_bytes)? != 4 {
-                return Ok(None);
-            } else {
-                Some(mask_bytes)
+            // A fixed-size read, so the mask isn't copied with a variable-length
+            // memcpy and then loaded back as one word.
+            match cursor.read_exact(&mut mask_bytes) {
+                Err(ref err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+                Err(err) => return Err(err.into()),
+                Ok(()) => Some(mask_bytes),
             }
         } else {
             None
@@ -516,5 +518,21 @@ mod tests {
         let f = Frame::message(Bytes::from_static(b"hi there"), OpCode::Data(Data::Text), true);
         let view = format!("{f}");
         assert!(view.contains("payload:"));
+    }
+
+    #[test]
+    fn parse_waits_for_whole_masked_header() {
+        // 2 bytes, a 16-bit length of 256 and the mask.
+        let raw = [0x82, 0xfe, 0x01, 0x00, 1, 2, 3, 4];
+        for end in 0..raw.len() {
+            let mut cursor = Cursor::new(&raw[..end]);
+            assert!(FrameHeader::parse(&mut cursor).unwrap().is_none(), "{end} bytes");
+            assert_eq!(cursor.position(), 0);
+        }
+        let mut cursor = Cursor::new(&raw[..]);
+        let (header, length) = FrameHeader::parse(&mut cursor).unwrap().unwrap();
+        assert_eq!(header.mask, Some([1, 2, 3, 4]));
+        assert_eq!(length, 256);
+        assert_eq!(cursor.position(), 8);
     }
 }

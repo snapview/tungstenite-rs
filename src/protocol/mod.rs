@@ -53,6 +53,13 @@ pub struct WebSocketConfig {
     /// performance a smaller buffer, e.g. 4 KiB, would be appropriate to lower total
     /// memory usage.
     ///
+    /// A frame can grow the read buffer beyond this size. Once the buffer's capacity is past the
+    /// larger of four times this size and 64 KiB, it is replaced with a buffer of this size when a
+    /// frame completes and no further frame header has been read, so the larger allocation
+    /// is freed once the messages read from it are dropped. While more frames are already
+    /// buffered, it is kept and reused. The capacity checked leaves out bytes already consumed,
+    /// so an allocation past the limit can still be kept.
+    ///
     /// The default value is 128 KiB.
     pub read_buffer_size: usize,
     /// The target minimum size of the write buffer to reach before writing the data
