@@ -95,7 +95,21 @@ pub fn connect_with_config<Req: IntoClientRequest>(
         match try_client_handshake(request, config) {
             Err(Error::Http(res)) if res.status().is_redirection() && attempt < max_redirects => {
                 if let Some(location) = res.headers().get("Location") {
-                    uri = location.to_str()?.parse::<Uri>()?;
+                    let redirect_uri: Uri = location.to_str()?.parse::<Uri>()?;
+                    // Never follow a redirect that downgrades a `wss://`
+                    // connection to plaintext `ws://`: the caller asked for
+                    // TLS, and silently dropping it on a redirect would lose
+                    // the property the `wss` scheme exists to promise, with
+                    // no signal. Refuse the redirect and surface the
+                    // redirect response itself as the error, exactly as for
+                    // a redirect response without a `Location` header.
+                    if matches!(uri_mode(&uri), Ok(Mode::Tls))
+                        && matches!(uri_mode(&redirect_uri), Ok(Mode::Plain))
+                    {
+                        warn!("Refusing redirect from {uri:?} to plaintext {redirect_uri:?}");
+                        return Err(Error::Http(res));
+                    }
+                    uri = redirect_uri;
                     debug!("Redirecting to {uri:?}");
                     continue;
                 } else {
