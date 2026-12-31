@@ -174,7 +174,7 @@ impl FrameCodec {
                 let advanced = cursor.position();
                 bytes::Buf::advance(&mut self.in_buffer, advanced as _);
 
-                if let Some((_, len)) = &self.header {
+                let needed = if let Some((_, len)) = &self.header {
                     // Enforce frame size limit early. Compare in u64 before
                     // narrowing so a length above usize::MAX can't wrap on
                     // 32-bit/wasm32 targets and slip past the check.
@@ -184,14 +184,13 @@ impl FrameCodec {
                             max_size,
                         }));
                     }
-                    let len = *len as usize;
-
-                    // Reserve full message length only once, even for multiple
-                    // loops or if WouldBlock errors cause multiple fn calls.
-                    self.in_buffer.reserve(len);
+                    *len as usize
                 } else {
-                    self.in_buffer.reserve(FrameHeader::MAX_SIZE);
-                }
+                    FrameHeader::MAX_SIZE
+                };
+                // reserve takes additional bytes. We may already have part of
+                // the header or payload, or even bytes from the next frame.
+                self.in_buffer.reserve(needed.saturating_sub(self.in_buffer.len()));
             }
 
             if let Some((_, len)) = &self.header {
@@ -341,6 +340,33 @@ mod tests {
             sock.read(None).unwrap().unwrap().into_payload(),
             &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07][..]
         );
+    }
+
+    #[test]
+    fn read_partial_header_without_growing_buffer() {
+        let mut codec = super::FrameCodec::new(super::FrameHeader::MAX_SIZE);
+        codec.in_buffer.extend_from_slice(&[0x82]);
+        let capacity = codec.in_buffer.capacity();
+        let frame = codec.read_frame(&mut &[0x00][..], None, false, true).unwrap().unwrap();
+        assert!(frame.payload().is_empty());
+        assert_eq!(codec.in_buffer.capacity(), capacity - 2);
+    }
+
+    #[test]
+    fn read_buffered_payload_without_growing_buffer() {
+        let wire = [0x82, 0x06, 1, 2, 3, 4, 5, 6, 0x82, 0x00];
+        // Cover partial payloads and read-ahead into the next frame.
+        for split in 2..=wire.len() {
+            let mut codec = super::FrameCodec::new(wire.len());
+            codec.in_buffer.extend_from_slice(&wire[..split]);
+            let capacity = codec.in_buffer.capacity();
+            let mut stream = &wire[split..];
+            let frame = codec.read_frame(&mut stream, Some(6), false, true).unwrap().unwrap();
+            assert_eq!(frame.payload(), &wire[2..8]);
+            assert_eq!(codec.in_buffer.capacity(), capacity - 8, "split {split}");
+            let next = codec.read_frame(&mut stream, Some(6), false, true).unwrap().unwrap();
+            assert!(next.payload().is_empty());
+        }
     }
 
     #[test]
